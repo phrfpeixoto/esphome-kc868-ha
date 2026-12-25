@@ -8,7 +8,29 @@ namespace esphome {
 
     void KC868HaComponent::setup() {
       this->last_rx_ms_ = millis();
+      this->last_stats_ms_ = this->last_rx_ms_;
       ESP_LOGD(TAG, "KC868HaComponent::setup");
+    }
+
+    bool KC868HaComponent::is_release_pending_() {
+      for (auto *sensor : this->binary_sensors_) {
+        if (sensor->is_release_pending(this->tx_release_timeout_ms_))
+          return true;
+      }
+      return false;
+    }
+
+    void KC868HaComponent::log_stats_() {
+      const uint32_t now = millis();
+      if (this->stats_interval_ms_ == 0 ||
+          static_cast<uint32_t>(now - this->last_stats_ms_) < this->stats_interval_ms_)
+        return;
+      this->last_stats_ms_ = now;
+      ESP_LOGI(TAG, "stats: rx_bytes=%u rx_frames=%u unmatched=%u discarded_bytes=%u recovered=%u tx_frames=%u last_rx=%us ago",
+               static_cast<unsigned>(this->stat_rx_bytes_), static_cast<unsigned>(this->stat_rx_frames_),
+               static_cast<unsigned>(this->stat_rx_unmatched_), static_cast<unsigned>(this->stat_rx_discarded_),
+               static_cast<unsigned>(this->stat_recovered_), static_cast<unsigned>(this->stat_tx_frames_),
+               static_cast<unsigned>(static_cast<uint32_t>(now - this->last_rx_ms_) / 1000));
     }
 
     void KC868HaComponent::enqueue_tx(KC868HaSwitch *output) {
@@ -25,6 +47,8 @@ namespace esphome {
     }
 
     void KC868HaComponent::loop() {
+      this->log_stats_();
+
       // Read the currently available batch before scanning it without moving bytes.
       const size_t available_bytes = this->available();
       for (size_t i = 0; i < available_bytes; i++) {
@@ -33,6 +57,7 @@ namespace esphome {
           break;
         this->last_rx_ms_ = millis();
         this->rx_buffer_.push_back(byte);
+        this->stat_rx_bytes_++;
       }
 
       size_t offset = 0;
@@ -51,6 +76,7 @@ namespace esphome {
         if (!(data[19] == crc_h && data[20] == crc_l)) {
           offset++;
           this->rx_discarded_bytes_++;
+          this->stat_rx_discarded_++;
           continue;
         }
 
@@ -61,22 +87,22 @@ namespace esphome {
         ESP_LOGD(TAG, "uart bus receive %s", format_uart_data(data, 21));
         ESP_LOGD(TAG, "uart crc=%x:%x, calc crc=%x:%x", data[19], data[20], crc_h, crc_l);
 
-        for (auto & element : this->binary_sensors_)
-          {
-            if (element->get_target_relay_controller_addr() == data[0] &&
-                element->get_switch_adapter_addr() == data[3]) {
-
-              for (int i = 7; i <= 17; i += 2) {
-                if (data[i] == (element->get_bind_output() + 100)) {
-                  if (data[i+1] == 1) {
-                    element->publish_state(true);
-                  } else if (data[i+1] == 2) {
-                    element->publish_state(false);
-                  }
-                }
-              }
-            }
+        this->stat_rx_frames_++;
+        bool matched = false;
+        for (auto *element : this->binary_sensors_) {
+          if (element->get_target_relay_controller_addr() != data[0] ||
+              element->get_switch_adapter_addr() != data[3])
+            continue;
+          matched = true;
+          for (int i = 7; i <= 17; i += 2) {
+            if (element->handle_event(data[i], data[i + 1]))
+              this->stat_recovered_++;
           }
+        }
+        if (!matched) {
+          this->stat_rx_unmatched_++;
+          ESP_LOGD(TAG, "RX frame for target %u from adapter %u matches no binary_sensor", data[0], data[3]);
+        }
         offset += 21;
       }
       // Compact once per batch; retain any incomplete frame for the next loop.
@@ -98,6 +124,11 @@ namespace esphome {
         return;
       }
 
+      // The adapter does not check for a busy bus before reporting a release, so
+      // transmitting while a button is held is likely to destroy that frame.
+      if (this->is_release_pending_())
+        return;
+
       if (this->has_tx_occurred_ &&
           static_cast<uint32_t>(millis() - this->last_tx_ms_) < this->tx_guard_time_ms_)
         return;
@@ -113,6 +144,7 @@ namespace esphome {
       this->flush();
       this->last_tx_ms_ = millis();
       this->has_tx_occurred_ = true;
+      this->stat_tx_frames_++;
       ESP_LOGD(TAG, "TX guard started (%u ms)", static_cast<unsigned>(this->tx_guard_time_ms_));
       ESP_LOGD(TAG, "uart bus send %s", format_uart_data(frame.data(), frame.size()));
       this->tx_deferred_logged_ = false;
@@ -120,9 +152,54 @@ namespace esphome {
 
     void KC868HaComponent::dump_config(){
       ESP_LOGCONFIG(TAG, "KC868HaComponent::dump_config");
-      ESP_LOGCONFIG(TAG, "KC868-HA code version: 2026.09.31.1");
+      ESP_LOGCONFIG(TAG, "KC868-HA code version: 2026.12.25.1");
       ESP_LOGCONFIG(TAG, "  TX quiet time: %u ms", static_cast<unsigned>(this->tx_quiet_time_ms_));
       ESP_LOGCONFIG(TAG, "  TX guard time: %u ms", static_cast<unsigned>(this->tx_guard_time_ms_));
+      ESP_LOGCONFIG(TAG, "  TX release timeout: %u ms", static_cast<unsigned>(this->tx_release_timeout_ms_));
+      ESP_LOGCONFIG(TAG, "  Stats interval: %u ms", static_cast<unsigned>(this->stats_interval_ms_));
+    }
+
+    bool KC868HaBinarySensor::handle_event(uint8_t output, uint8_t action) {
+      if (this->input_mode_ == INPUT_MODE_MOMENTARY) {
+        // Momentary frames carry the plain output number and action 1.
+        if (output != this->bind_output_ || action != 1)
+          return false;
+        // No release will follow, so emit a complete press for on_press to fire every time.
+        this->publish_state(true);
+        this->publish_state(false);
+        return false;
+      }
+
+      // EdgeEvent frames carry the output number + 100.
+      if (output != this->bind_output_ + 100)
+        return false;
+
+      if (action == 1) {
+        const bool release_lost = this->pressed_;
+        // ESPHome drops repeated states: without this, a lost release would also
+        // swallow the next press.
+        if (release_lost)
+          this->publish_state(false);
+        this->pressed_ = true;
+        this->pressed_ms_ = millis();
+        this->publish_state(true);
+        return release_lost;
+      }
+
+      if (action == 2) {
+        const bool press_lost = !this->pressed_;
+        // A release without a press means that the press frame was lost.
+        if (press_lost)
+          this->publish_state(true);
+        this->pressed_ = false;
+        this->publish_state(false);
+        return press_lost;
+      }
+      return false;
+    }
+
+    bool KC868HaBinarySensor::is_release_pending(uint32_t timeout_ms) const {
+      return this->pressed_ && static_cast<uint32_t>(millis() - this->pressed_ms_) < timeout_ms;
     }
 
     void KC868HaBinarySensor::setup() {
@@ -130,10 +207,11 @@ namespace esphome {
       this->publish_initial_state(false);
     }
     void KC868HaBinarySensor::dump_config(){
-      ESP_LOGCONFIG(TAG, "KC868HaBinarySensor::dump_config; target=%u adapter=%u output=%u",
+      ESP_LOGCONFIG(TAG, "KC868HaBinarySensor::dump_config; target=%u adapter=%u output=%u mode=%s",
         this->get_target_relay_controller_addr(),
         this->get_switch_adapter_addr(),
-        this->get_bind_output()
+        this->get_bind_output(),
+        this->input_mode_ == INPUT_MODE_MOMENTARY ? "momentary" : "edge_event"
       );
     }
 
