@@ -4,12 +4,10 @@ more information, you can check with KinCony's webpage: https://www.kincony.com
 The optional `tx_quiet_time` setting controls how long the bus must have no new
 RX activity before a queued frame can be transmitted. It defaults to `100ms`.
 New RX bytes restart the wait; RX processing continues while TX is queued.
-The TX queue holds at most one pending state per logical output, keyed by
-`(switch_adapter_addr, bind_output)`. Repeated updates replace the pending desired
-state for that output, naturally limiting the queue to the distinct outputs among
-the registered switches. There is no fixed queue limit or capacity-based discard.
-Full output-state frames are built at send time to avoid replaying stale states
-for other outputs.
+The TX queue holds at most one pending entry per target controller. One frame
+carries the state of all outputs of that target, and every adapter configured for
+it accepts the frame. The frame is built at send time, so it never replays stale
+states.
 
 After each UART write completes, `tx_guard_time` controls the delay before another
 frame can be sent. This optional setting defaults to `100ms`. Both the guard and
@@ -21,11 +19,52 @@ The RX parser retains partial frames between loop calls. On a CRC mismatch it
 discards one byte and retries the next 21-byte window, preserving subsequent
 valid frames instead of clearing the UART RX buffer.
 
+LED frames are also held while an `edge_event` button is pressed, because the
+adapter does not check whether the bus is busy before reporting the release.
+`tx_release_timeout` (default `2s`) limits that wait.
+
 ```yaml
 kc868_ha:
   tx_quiet_time: 150ms
   tx_guard_time: 100ms
+  tx_release_timeout: 2s
+  stats_interval: 60s # 0s disables the periodic stats log line
 ```
+
+## Input modes
+
+Set `mode` on each `binary_sensor` to match the "Switcher Type" configured on the
+adapter with HA485_Ctrl:
+
+| `mode` | Switcher Type | Adapter sends |
+|---|---|---|
+| `edge_event` (default) | EdgeEvent, RisingEdge/FallingEdge set to EvtON/EvtOFF | one frame on press, one on release |
+| `momentary` | Momentary | one frame on press |
+
+In `edge_event` mode, a lost press is recovered when its release arrives, and a
+lost release no longer swallows the next press. `momentary` halves the traffic,
+but a lost frame is a lost tap.
+
+In `momentary` mode the sensor turns on and off immediately, so use `on_press`.
+Triggers that measure duration (`on_click`, `on_multi_click`) and delay filters
+such as `delayed_on` do not work with it.
+
+```yaml
+binary_sensor:
+  - platform: kc868_ha
+    target_relay_controller_addr: 2
+    switch_adapter_addr: 20
+    bind_output: 6
+    mode: momentary
+    on_press:
+      - light.toggle: channel_01
+```
+
+## Stats
+
+Every `stats_interval` the component logs a line with the bytes and valid frames
+received, frames that match no `binary_sensor`, discarded bytes, taps or releases
+recovered, frames sent, and the time since the last received byte.
 
 # Examples
 

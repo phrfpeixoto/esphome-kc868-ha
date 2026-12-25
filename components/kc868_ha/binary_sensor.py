@@ -1,7 +1,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import binary_sensor
-from esphome.const import CONF_ID
+from esphome.const import CONF_ID, CONF_MODE
 from . import Kc868HaComponent, KC868_HA_ID
 
 DEPENDENCIES = ['kc868_ha']
@@ -9,12 +9,19 @@ DEPENDENCIES = ['kc868_ha']
 kc868_ha_ns = cg.esphome_ns.namespace('kc868_ha')
 BinarySensor = kc868_ha_ns.class_('KC868HaBinarySensor', cg.Component, binary_sensor.BinarySensor)
 
+InputMode = kc868_ha_ns.enum('InputMode')
+INPUT_MODES = {
+    'edge_event': InputMode.INPUT_MODE_EDGE_EVENT,
+    'momentary': InputMode.INPUT_MODE_MOMENTARY,
+}
+
 CONFIG_SCHEMA = binary_sensor.binary_sensor_schema(BinarySensor).extend({
     cv.GenerateID(): cv.declare_id(BinarySensor),
     cv.GenerateID(KC868_HA_ID): cv.use_id(Kc868HaComponent),
     cv.Optional("target_relay_controller_addr", default=1): cv.int_range(min=1, max=128),
     cv.Optional("switch_adapter_addr", default=10): cv.int_range(min=10, max=99),
     cv.Required("bind_output"): cv.int_range(min=1, max=128),
+    cv.Optional(CONF_MODE, default='edge_event'): cv.enum(INPUT_MODES, lower=True),
 }).extend(cv.COMPONENT_SCHEMA)
 
 async def to_code(config):
@@ -25,4 +32,5 @@ async def to_code(config):
     cg.add(var.set_target_relay_controller_addr(config["target_relay_controller_addr"]))
     cg.add(var.set_switch_adapter_addr(config["switch_adapter_addr"]))
     cg.add(var.set_bind_output(config["bind_output"]))
+    cg.add(var.set_input_mode(config[CONF_MODE]))
     cg.add(paren.register_binary_sensor(var))
